@@ -64,6 +64,8 @@ type
     FConnected: Boolean;
     FAbandoned: Boolean;
     procedure ConfigureConn(Conn: TUniConnection; const Host, Database, User, Password: string; Port: Integer);
+    { Reopens a connection the server has closed under us. Checked before every statement. }
+    function EnsureConnected(Conn: TUniConnection; const What: string): Boolean;
     function RunOn(Conn: TUniConnection; const SQL: string; const Args: array of Variant; const What: string): Boolean;
     procedure DrainQueue;
     function ServerVersion: string;
@@ -293,6 +295,39 @@ begin
 end;
 
 {
+  Did the link itself die - wait_timeout, a server restart, a network blip - rather than the statement
+  being wrong? UniDAC flags those on EDAError and only then clears Connected, so check both: a plain SQL
+  error (bad syntax, duplicate key) must never look like this or it would be replayed pointlessly.
+}
+function IsLinkDown(E: Exception; Conn: TUniConnection): Boolean;
+begin
+  Result := ((E is EDAError) and EDAError(E).IsFatalError) or ((Conn <> nil) and not Conn.Connected);
+end;
+
+{
+  Costs nothing on the hot path - Connected is a local flag, not a round trip. This catches the case where
+  UniDAC already knows the link is gone; a socket the server closed silently is caught by the retry in RunOn
+  and Query instead.
+}
+function THiveDatabase.EnsureConnected(Conn: TUniConnection; const What: string): Boolean;
+begin
+  Result := False;
+  if Conn = nil then
+    Exit;
+  try
+    if not Conn.Connected then
+    begin
+      HiveLog(hlWarning, 'Database', What + ': connection was down, reopening');
+      Conn.Connect;
+    end; //if not Conn.Connected then
+    Result := Conn.Connected;
+  except
+    on E: Exception do
+      HiveLog(hlError, 'Database', Format('%s: reopen failed: %s', [What, E.Message]));
+  end;
+end;
+
+{
   Bind Args[I] to the parameter literally named pI.
 
   Must be by NAME, not by position. Statements built from a sorted field list CHILD:201) emit :p0 somewhere other than first,
@@ -335,34 +370,60 @@ begin
   Result := Result + ')';
 end;
 
+{
+  Replays once, and only when the link died. Safe because autocommit is on: a statement that reached the
+  server and committed returns a result rather than a fatal error, so a dead link means it never applied.
+  A plain SQL error is reported as-is and never replayed.
+}
 function THiveDatabase.RunOn(Conn: TUniConnection; const SQL: string; const Args: array of Variant; const What: string): Boolean;
 var
   Q: TUniQuery;
   T0: Cardinal;
+  Attempt: Integer;
+  Retry: Boolean;
 begin
   Result := False;
-  Q := TUniQuery.Create(nil);
-  try
+  for Attempt := 0 to 1 do
+  begin
+    if not EnsureConnected(Conn, What) then
+      Exit;
+    Retry := False;
+    Q := TUniQuery.Create(nil);
     try
-      Q.Connection := Conn;
-      Q.SQL.Text := SQL;
-      BindArgs(Q, Args);
-      T0 := GetTickCount;
-      Q.ExecSQL;
-      if LogAccepts(hlTrace) then
-        HiveLog(hlTrace, 'Database', Format('%s [%d ms] SQL: ''%s%s''', [What, GetTickCount - T0, SQL, BoundValues(Args)]))
-      else if LogAccepts(hlDebug) then
-        // at Debug the statement text is noise, but its effect is not - this is what answers "my data is not saving"
-        HiveLog(hlDebug, 'Database', Format('%s [%d ms] %d row(s) affected', [What, GetTickCount - T0, Q.RowsAffected]));
-      Result := True;
-    except
-      on E: Exception do
-        HiveLog(hlError, 'Database', Format('%s failed: %s SQL: ''%s''',
-          [What, E.Message, SQL]));
-    end;
-  finally
-    FreeAndNil(Q);
-  end;
+      try
+        Q.Connection := Conn;
+        Q.SQL.Text := SQL;
+        BindArgs(Q, Args);
+        T0 := GetTickCount;
+        Q.ExecSQL;
+        if LogAccepts(hlTrace) then
+          HiveLog(hlTrace, 'Database', Format('%s [%d ms] SQL: ''%s%s''', [What, GetTickCount - T0, SQL, BoundValues(Args)]))
+        else if LogAccepts(hlDebug) then
+          // at Debug the statement text is noise, but its effect is not - this is what answers "my data is not saving"
+          HiveLog(hlDebug, 'Database', Format('%s [%d ms] %d row(s) affected', [What, GetTickCount - T0, Q.RowsAffected]));
+        Result := True;
+      except
+        on E: Exception do
+          if (Attempt = 0) and IsLinkDown(E, Conn) then
+          begin
+            HiveLog(hlWarning, 'Database', Format('%s: lost the connection (%s), reconnecting and retrying', [What, E.Message]));
+            //UniDAC may still think it is up, so force it closed and let EnsureConnected reopen
+            try
+              Conn.Disconnect;
+            except
+              // already gone
+            end;
+            Retry := True;
+          end //if (Attempt = 0) and IsLinkDown(E, Conn) then
+          else
+            HiveLog(hlError, 'Database', Format('%s failed: %s SQL: ''%s''', [What, E.Message, SQL]));
+      end; //try..except
+    finally
+      FreeAndNil(Q);
+    end; //try..finally
+    if not Retry then
+      Break;
+  end; //for Attempt := 0 to 1 do
 end;
 
 procedure THiveDatabase.DrainQueue;
@@ -393,28 +454,51 @@ begin
   until False;
 end;
 
+//reopens and retries once on a dead link, as RunOn does; a read is idempotent so there is nothing to weigh
 function THiveDatabase.Query(const SQL: string; const Args: array of Variant): TUniQuery;
 var
   T0: Cardinal;
+  Attempt: Integer;
+  Retry: Boolean;
 begin
-  Result := TUniQuery.Create(nil);
-  try
-    Result.Connection := FReadConn;
-    Result.SQL.Text := SQL;
-    BindArgs(Result, Args);
-    T0 := GetTickCount;
-    Result.Open;
-    if LogAccepts(hlTrace) then
-      HiveLog(hlTrace, 'Database', Format('Query [%d ms] SQL: ''%s%s''', [GetTickCount - T0, SQL, BoundValues(Args)]))
-    else if LogAccepts(hlDebug) then
-      HiveLog(hlDebug, 'Database', Format('Query [%d ms] %d row(s) returned', [GetTickCount - T0, Result.RecordCount]));
-  except
-    on E: Exception do
-    begin
-      HiveLog(hlError, 'Database', Format('Query failed: %s SQL: ''%s''', [E.Message, SQL]));
-      FreeAndNil(Result);
-    end;
-  end;
+  Result := nil;
+  for Attempt := 0 to 1 do
+  begin
+    if not EnsureConnected(FReadConn, 'Query') then
+      Exit(nil);
+    Retry := False;
+    Result := TUniQuery.Create(nil);
+    try
+      Result.Connection := FReadConn;
+      Result.SQL.Text := SQL;
+      BindArgs(Result, Args);
+      T0 := GetTickCount;
+      Result.Open;
+      if LogAccepts(hlTrace) then
+        HiveLog(hlTrace, 'Database', Format('Query [%d ms] SQL: ''%s%s''', [GetTickCount - T0, SQL, BoundValues(Args)]))
+      else if LogAccepts(hlDebug) then
+        HiveLog(hlDebug, 'Database', Format('Query [%d ms] %d row(s) returned', [GetTickCount - T0, Result.RecordCount]));
+    except
+      on E: Exception do
+      begin
+        FreeAndNil(Result);
+        if (Attempt = 0) and IsLinkDown(E, FReadConn) then
+        begin
+          HiveLog(hlWarning, 'Database', Format('Query: lost the connection (%s), reconnecting and retrying', [E.Message]));
+          try
+            FReadConn.Disconnect;
+          except
+            // already gone
+          end;
+          Retry := True;
+        end //if (Attempt = 0) and IsLinkDown(E, FReadConn) then
+        else
+          HiveLog(hlError, 'Database', Format('Query failed: %s SQL: ''%s''', [E.Message, SQL]));
+      end; //on E: Exception do
+    end; //try..except
+    if not Retry then
+      Break;
+  end; //for Attempt := 0 to 1 do
 end;
 
 function THiveDatabase.Execute(const SQL: string; const Args: array of Variant): Boolean;

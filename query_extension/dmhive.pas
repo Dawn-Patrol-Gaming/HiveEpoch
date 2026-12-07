@@ -139,10 +139,14 @@ uses common;
 
 const
   LoggerName = 'HiveExt';
+  //CHILD:302 dumps go here, under Arma's folder - the original dropped them loose in the root
+  DumpFolder = 'hivedump';
 
 var
   //locale-independent, for parsing the timestamps at the head of scripts.log
   SqfDateFmt: TFormatSettings;
+  //a missing HiveExt.ini is reported once, not on every retried call
+  IniMissingLogged: Boolean = False;
 
   //helpers
 function RtlGenRandom(RandomBuffer: Pointer; RandomBufferLength: ULONG): BOOL; stdcall; external 'advapi32.dll' name 'SystemFunction036';
@@ -276,8 +280,24 @@ var
   ObjDBHost, ObjDBName, ObjDBUser, ObjDBPass: string;
   ObjDBPort: integer;
 begin
+  Result := False;
   //follow how hive did it, use -profiles that is passed, otherwise just look adjacent to dll (my fallback)
-  FHiveIniFile := TiniFile.Create(MakeFileName(GetConfigDir, 'HiveExt.ini'));
+  HiveIniPath := MakeFileName(GetConfigDir, 'HiveExt.ini');
+  { TIniFile quietly hands back defaults for a file that is not there, which surfaced as a connect failure
+    against an empty database name. Say where we looked instead - once, as every call retries Startup. }
+  if not FileExists(HiveIniPath) then
+  begin
+    if not IniMissingLogged then
+    begin
+      HiveLogName := AppDir + DLLName + '.log';
+      HiveLog(hlError, 'HiveExt', 'Unable to find ' + HiveIniPath + ' - check -profiles= points at the folder holding it');
+      IniMissingLogged := True;
+    end; //if not IniMissingLogged then
+    Exit;
+  end; //if not FileExists(HiveIniPath) then
+  IniMissingLogged := False;
+
+  FHiveIniFile := TiniFile.Create(HiveIniPath);
 
   LogLevel := ParseHiveLogLevel(FHiveIniFile.ReadString('Logger', 'Level', 'information'), hlInformation);
   LogFileName := AppDir + FHiveIniFile.ReadString('Logger', 'Filename', DLLName + '.log');
@@ -699,7 +719,7 @@ end;
 function TDataModuleHive.HStreamObjects(P: TSqfParams): TSqfValue;
 var
   LegacyStream: boolean;
-  FileName, LastFileName: string;
+  FileName, LastFileName, DumpDir, Prefix, OldFile: string;
   Dump: TStringStream;
   I: Integer;
   Line: AnsiString;
@@ -736,6 +756,9 @@ begin
       Exit(StatusValue2('ERROR', TSqfValue.CreateStr('Instance already initialized')));
 
     LastFileName := string(P[0].AsStringAny);
+    //the new dump's own cleanup normally got there first - "please manually delete" a missing file helps no one
+    if not FileExists(LastFileName) then
+      Exit(StatusValue2('NOTICE', TSqfValue.CreateStr(AnsiString(LastFileName + ' was already removed'))));
     if not DeleteFile(PChar(LastFileName)) then
       Result := StatusValue2('WARNING', TSqfValue.CreateStr(AnsiString(
         'Failed to delete previous hive DB file, please manually delete the file. ' +
@@ -754,9 +777,12 @@ begin
     Exit;
   end; //if LegacyStream then
 
-  //dump the whole queue to a file named after the init key, return the name, written relative to the cwd, like the C++ ofstream,
-  //and as one long line.
-  FileName := 'ObjectData' + string(FInitKey) + '.sqf';
+  { Dump the whole queue as one long line, under Arma's folder like the C++ ofstream but in DumpFolder. The instance
+    is in the name so several servers can share one Arma folder and each only ever clears out its own dumps. }
+  DumpDir := TPath.Combine(GetCurrentDir, DumpFolder);
+  ForceDirectories(DumpDir);
+  Prefix := Format('ObjectData_%d_', [FServerId]);
+  FileName := Prefix + string(FInitKey) + '.sqf';
   Dump := TStringStream.Create('', TEncoding.ANSI);
   try
     Dump.WriteString('[');
@@ -768,13 +794,31 @@ begin
       else
         Dump.WriteString(string(Line) + ',');
     end; //for I := 0 to FStream.Count - 1 do
-    Dump.SaveToFile(FileName);
+    Dump.SaveToFile(TPath.Combine(DumpDir, FileName));
   finally
     Dump.Free;
   end; //try..finally
   HiveLog(hlInformation, LoggerName, Format('Loaded %d objects from the SQL database', [FStream.Count]));
   ClearStream;
-  Result := TSqfValue.CreateStr(AnsiString(FileName));
+
+  //this instance's older dumps only - written first, so a failed write never leaves it with nothing
+  try
+    for OldFile in TDirectory.GetFiles(DumpDir, Prefix + '*.sqf') do
+      if ExtractFileName(OldFile).StartsWith(Prefix, True) and SameText(ExtractFileExt(OldFile), '.sqf') and
+        not SameText(ExtractFileName(OldFile), FileName) then
+      begin
+        if DeleteFile(OldFile) then
+          HiveLog(hlDebug, LoggerName, 'Deleted old object dump ' + OldFile)
+        else
+          HiveLog(hlWarning, LoggerName, 'Could not delete old object dump ' + OldFile);
+      end; //if ExtractFileName(OldFile).StartsWith(Prefix, True) and ...
+  except
+    on E: Exception do
+      HiveLog(hlWarning, LoggerName, 'Object dump cleanup failed: ' + E.Message);
+  end;
+
+  //relative, as the original returned it - written and loaded against the same folder, just one level down
+  Result := TSqfValue.CreateStr(AnsiString(DumpFolder + '\' + FileName));
 end;
 
 //CHILD:400

@@ -31,6 +31,8 @@ var
     thread could outlive its own logger. }
   HiveLogLevel: THiveLogLevel = hlInformation;
   HiveLogName: string = '';
+  //HiveExt.ini, so [Logger] Level can be changed on a running server - see RefreshLogLevel
+  HiveIniPath: string = '';
 
 function CleanString(AValue: string): string;
 function ExcludeTrailingPathDelimiter(TheString: string): string;
@@ -48,6 +50,9 @@ procedure HiveLog(Level: THiveLogLevel; const Source, Msg: string);
 //orig hive - Poco::Logger::parseLevel names. Unknown text falls back to Default.
 function ParseHiveLogLevel(const S: string; Default: THiveLogLevel): THiveLogLevel;
 function HiveLogLevelName(Level: THiveLogLevel): string;
+{ Re-reads [Logger] Level from HiveIniPath on every request, so debug can be switched on without a
+  restart. ~30 us a call. Arma's thread only - the worker just reads the result. }
+procedure RefreshLogLevel;
 
 //strictly for hive, in case weird values are in ini files for hive
 function ReadIniBool(AValue: string; Default: Boolean): Boolean;
@@ -70,7 +75,7 @@ function HiveCallExtension(const Request: AnsiString; OutputSize: Integer): Ansi
 
 implementation
 
-uses dmhive, dmcustom;
+uses System.IniFiles, dmhive, dmcustom;
 
 function CleanString(AValue: string): string;
 var
@@ -201,6 +206,9 @@ begin
           FLogFile := MakeFileName(AppDir, 'log_' + FormatDateTime('yyyy_mm_dd', now) + '.log')
         else
         begin
+          //a bare file name goes beside the profile, not nowhere
+          if ExtractFilePath(TheFile) = '' then
+            TheFile := MakeFileName(AppDir, TheFile);
           TheDir := ExtractFilePath(TheFile);
           if trim(TheDir) <> '' then
             if not DirectoryExists(TheDir) then
@@ -209,11 +217,12 @@ begin
             Exit;
           FLogFile := TheFile;
         end;
-        try
-          fs := TFileStream.Create(FLogFile, fmOpenReadWrite or fmShareDenyNone);
-        except
-          fs := TFileStream.Create(FLogFile, fmCreate);
-        end;
+        { Create only when it is not there. Falling back to fmCreate on any open failure truncated the whole
+          log whenever something else held it (an editor, a scanner) - losing a line beats losing the file. }
+        if FileExists(FLogFile) then
+          fs := TFileStream.Create(FLogFile, fmOpenWrite or fmShareDenyNone)
+        else
+          fs := TFileStream.Create(FLogFile, fmCreate or fmShareDenyNone);
         fs.Seek(0, soFromEnd);
         TheMessage := FormatDateTime('yyyy-mm-dd hh:nn:ssAM/PM', Now) + ' - ' + CleanString(TheMsg) + sLineBreak;
         // UTF8, not TEncoding.Default. Default is the machine's ANSI codepage,
@@ -257,6 +266,33 @@ begin
   Result := LevelNames[Level];
 end;
 
+procedure RefreshLogLevel;
+var
+  Ini: TMemIniFile;
+  NewLevel: THiveLogLevel;
+begin
+  if HiveIniPath = '' then
+    Exit;
+  try
+    Ini := TMemIniFile.Create(HiveIniPath);
+    try
+      //no default: a missing key or file, or a half-saved one, keeps the current level
+      NewLevel := ParseHiveLogLevel(Ini.ReadString('Logger', 'Level', ''), HiveLogLevel);
+    finally
+      FreeAndNil(Ini);
+    end;
+    if NewLevel <> HiveLogLevel then
+    begin
+      //straight to LogIt so the switch is recorded whatever either level filters
+      LogIt('HiveExt: [Notice] Logging level changed from ' + LevelNames[HiveLogLevel] + ' to ' + LevelNames[NewLevel],
+        HiveLogName);
+      HiveLogLevel := NewLevel;
+    end; //if NewLevel <> HiveLogLevel then
+  except
+    // unreadable right now (mid-save, locked) - keep the current level, the next request reads it again
+  end;
+end;
+
 function LogAccepts(Level: THiveLogLevel): Boolean;
 begin
   Result := (HiveLogLevel <> hlNone) and (Ord(Level) <= Ord(HiveLogLevel));
@@ -268,6 +304,17 @@ begin
     Exit;
   // LogIt timestamps every line, so no need to prepend one like hive did
   LogIt(Source + ': [' + LevelNames[Level] + '] ' + Msg, HiveLogName);
+end;
+
+//the legacy CHILD:302 stream calls once per object - not worth rereading the ini for each
+function IsStreamCall(const Request: AnsiString): Boolean;
+var
+  I: Integer;
+begin
+  I := 1;
+  while (I <= Length(Request)) and CharInSet(Request[I], [' ', #9, #10, #13]) do
+    Inc(I);
+  Result := Copy(Request, I, 10) = AnsiString('CHILD:302:');
 end;
 
 function HiveCallExtension(const Request: AnsiString; OutputSize: Integer): AnsiString;
@@ -287,13 +334,19 @@ begin
       end;
     end;
 
+    if not IsStreamCall(Request) then
+      RefreshLogLevel;
     Result := DataModuleHive.CallExtension(Request, OutputSize);
 
     if DataModuleHive.ShutdownRequested then
       FreeAndNil(DataModuleHive); // the destructor does the teardown
   except
     on E: Exception do
-      Result := ''; // never let anything escape into Arma
+    begin
+      //still nothing back to Arma - that is how HiveExt reports failure - but say why
+      HiveLog(hlError, 'HiveExt', 'Unhandled ' + E.ClassName + ': ' + E.Message + ' for ' + string(Request));
+      Result := '';
+    end; //on E: Exception do
   end;
 end;
 
@@ -349,8 +402,9 @@ begin
   if AppDir = EmptyStr then
     AppDir := GetConfigDir;
 
+  //toArma is Arma's output buffer - nothing has been written yet, and it may not be terminated
   if DebugLog then
-    LogIt('procedure RVExtension(toArma: PAnsiChar = ' + string(toArma) + ' ; outputSize: Integer = ' + IntToStr(outputSize) +
+    LogIt('procedure RVExtension(outputSize: Integer = ' + IntToStr(outputSize) +
       '; fromArma: PAnsiChar = ' + string(fromArma) + '); stdcall; export;');
 
   // HiveExt replacement. This is the only place the two sides meet: a CHILD
