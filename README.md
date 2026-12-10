@@ -12,7 +12,7 @@ It is a port of [icomrade/icomradeHiveEpoch](https://github.com/icomrade/icomrad
 - **Survives a dropped database connection.** If MySQL closes the connection (`wait_timeout`, a MySQL restart, a network blip), the hive reopens it and retries the statement once instead of losing it. Ordinary SQL errors are never retried.
 - **Doesn't take your server down.** If the hive can't start (bad config, database unreachable), it returns nothing for that call and tries again on the next one. The original exits the whole process.
 - **Unloads cleanly.** In testing, the original DLL hung when it was unloaded (its logger never finished shutting down). This one unloads cleanly, and repeated start/stop cycles were checked for memory leaks.
-- **Uses query parameters.** Values are passed to MySQL as parameters instead of being escaped by hand and pasted into the SQL text.
+- **Uses query parameters.** Values are passed to MySQL as parameters instead of being concatenated into SQL text, which is unsafe.
 
 ## Installing
 
